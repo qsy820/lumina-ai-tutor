@@ -26,8 +26,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script src="katex.min.js"></script>
 <script src="auto-render.min.js"></script>
 <script src="highlight.min.js"></script>
+<script src="mermaid.min.js"></script>
 <style>
   :root {
+    --base-font-size: 14px;
     --text: #ECECEF;
     --text-sec: #C8C8D0;
     --muted: #84848F;
@@ -82,7 +84,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: transparent;
     color: var(--text);
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
-    font-size: 13.8px;
+    font-size: var(--base-font-size);
     line-height: 1.72;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
@@ -280,6 +282,30 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .code-wrap pre code {
     background: transparent; color: inherit; padding: 0; border-radius: 0;
   }
+  .mermaid-wrap {
+    margin: 10px 0;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    background: var(--code-bg);
+  }
+  .mermaid-stage {
+    padding: 12px 10px;
+    overflow-x: auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 44px;
+  }
+  .mermaid-stage svg {
+    max-width: 100%;
+    height: auto;
+  }
+  .mermaid-placeholder {
+    color: var(--muted);
+    font-size: 12px;
+    padding: 10px 12px;
+  }
   .ai-body table {
     border-collapse: collapse; margin: 10px 0; width: 100%; font-size: 12.8px;
   }
@@ -298,6 +324,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     margin-top: 10px;
     display: flex; align-items: center; justify-content: space-between;
     font-size: 11px; color: var(--muted);
+  }
+  .ai-footer-actions {
+    display: inline-flex; align-items: center; gap: 6px;
   }
   .ai-copy-btn {
     background: transparent; border: 1px solid var(--chip-border);
@@ -387,6 +416,89 @@ let activeStatus = null;
 let activeCard = null;
 let activeRawMarkdown = "";
 let userScrolledUp = false;
+let latestTurnAnchor = null;
+let mmdSeq = 0;
+let currentTheme = "dark";
+
+function initMermaidTheme(mode) {
+  currentTheme = mode === "light" ? "light" : "dark";
+  if (!window.mermaid) return;
+  const isDark = currentTheme === "dark";
+  try {
+    window.mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "loose",
+      theme: "base",
+      themeVariables: isDark ? {
+        background: "transparent",
+        fontFamily: '"Microsoft YaHei UI", "Segoe UI", sans-serif',
+        fontSize: "13px",
+        primaryColor: "#26262C",
+        primaryTextColor: "#F4F4F5",
+        primaryBorderColor: "#52525B",
+        secondaryColor: "#1E1E22",
+        secondaryTextColor: "#E4E4E7",
+        secondaryBorderColor: "#3F3F46",
+        tertiaryColor: "#2B2B31",
+        lineColor: "#A1A1AA",
+        textColor: "#ECECEF",
+        edgeLabelBackground: "#18181B",
+        mainBkg: "#26262C",
+        nodeBorder: "#52525B",
+        clusterBkg: "rgba(255,255,255,0.03)",
+        clusterBorder: "#3F3F46",
+        titleColor: "#F4F4F5",
+      } : {
+        background: "transparent",
+        fontFamily: '"Microsoft YaHei UI", "Segoe UI", sans-serif',
+        fontSize: "13px",
+        primaryColor: "#FFFFFF",
+        primaryTextColor: "#18181B",
+        primaryBorderColor: "#A1A1AA",
+        secondaryColor: "#F2F1EC",
+        secondaryTextColor: "#27272A",
+        secondaryBorderColor: "#D4D4D8",
+        tertiaryColor: "#EAE8E1",
+        lineColor: "#52525B",
+        textColor: "#18181B",
+        edgeLabelBackground: "#FAF9F6",
+        mainBkg: "#FFFFFF",
+        nodeBorder: "#A1A1AA",
+        clusterBkg: "rgba(24,24,27,0.03)",
+        clusterBorder: "#D4D4D8",
+        titleColor: "#18181B",
+      },
+      flowchart: { useMaxWidth: true, htmlLabels: true, curve: "basis" },
+    });
+  } catch (e) {}
+}
+initMermaidTheme("dark");
+
+function renderMermaidInto(stage, src) {
+  if (!window.mermaid || !stage) return false;
+  const id = "mmd_svg_" + (++mmdSeq);
+  try {
+    window.mermaid.render(id, src, function(svgCode) {
+      stage.innerHTML = svgCode;
+    });
+    return true;
+  } catch (e) {
+    // 清理 mermaid 失败时可能残留在 body 的临时节点
+    const stray = document.getElementById("d" + id) || document.getElementById(id);
+    if (stray && stray.parentNode) stray.parentNode.removeChild(stray);
+    return false;
+  }
+}
+
+function rerenderAllMermaid() {
+  document.querySelectorAll(".mermaid-wrap[data-mermaid-src]").forEach(wrap => {
+    const src = wrap.getAttribute("data-mermaid-src") || "";
+    const stage = wrap.querySelector(".mermaid-stage");
+    if (src && stage) {
+      renderMermaidInto(stage, src);
+    }
+  });
+}
 
 window.addEventListener("scroll", function() {
   const dist = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
@@ -395,6 +507,19 @@ window.addEventListener("scroll", function() {
 
 function scrollToBottom(force) {
   if (!force && userScrolledUp) return;
+  window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "auto" });
+}
+
+function smartScrollForStreaming() {
+  if (userScrolledUp) return;
+  if (latestTurnAnchor) {
+    const anchorTop = latestTurnAnchor.getBoundingClientRect().top + window.scrollY;
+    const totalNeeded = document.documentElement.scrollHeight - anchorTop;
+    if (totalNeeded <= window.innerHeight - 12) {
+      window.scrollTo({ top: Math.max(0, anchorTop - 10), behavior: "auto" });
+      return;
+    }
+  }
   window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "auto" });
 }
 
@@ -472,17 +597,62 @@ function renderMarkdownWithMath(md) {
   return html;
 }
 
-function enhanceCodeBlocks(container) {
+function enhanceCodeBlocks(container, isFinal) {
   const pres = container.querySelectorAll("pre");
   pres.forEach((pre) => {
-    if (pre.parentElement && pre.parentElement.classList.contains("code-wrap")) return;
+    if (pre.parentElement && (pre.parentElement.classList.contains("code-wrap") || pre.parentElement.classList.contains("mermaid-wrap"))) return;
     const code = pre.querySelector("code");
     const rawText = code ? code.textContent : pre.textContent;
     let lang = "text";
     if (code && code.className) {
       const m = code.className.match(/language-([\w+-]+)/);
-      if (m) lang = m[1];
+      if (m) lang = m[1].toLowerCase();
     }
+
+    // Mermaid 矢量图解：流式输出期间先显示柔和占位，完成后离线渲染 SVG
+    if (lang === "mermaid" && window.mermaid) {
+      const wrap = document.createElement("div");
+      wrap.className = "mermaid-wrap";
+      wrap.setAttribute("data-mermaid-src", rawText);
+
+      const head = document.createElement("div");
+      head.className = "code-head";
+      const lbl = document.createElement("span");
+      lbl.textContent = "图解 · mermaid";
+      const btn = document.createElement("button");
+      btn.className = "copy-code-btn";
+      btn.textContent = "复制源码";
+      btn.onclick = () => {
+        copyViaBridge(rawText);
+        btn.textContent = "已复制";
+        setTimeout(() => btn.textContent = "复制源码", 1100);
+      };
+      head.appendChild(lbl);
+      head.appendChild(btn);
+      wrap.appendChild(head);
+
+      if (!isFinal) {
+        const ph = document.createElement("div");
+        ph.className = "mermaid-placeholder";
+        ph.textContent = "正在绘制矢量图解…";
+        wrap.appendChild(ph);
+        pre.parentNode.insertBefore(wrap, pre);
+        pre.remove();
+        return;
+      }
+
+      const stage = document.createElement("div");
+      stage.className = "mermaid-stage";
+      const ok = renderMermaidInto(stage, rawText.trim());
+      if (ok) {
+        wrap.appendChild(stage);
+        pre.parentNode.insertBefore(wrap, pre);
+        pre.remove();
+        return;
+      }
+      // 语法异常时平滑回退到高亮代码块
+    }
+
     if (code && window.hljs) {
       try { window.hljs.highlightElement(code); } catch (e) {}
     }
@@ -529,6 +699,13 @@ window.LuminaAPI = {
     document.documentElement.setAttribute("data-theme", mode === "light" ? "light" : "dark");
     const link = document.getElementById("hljs-theme");
     if (link) link.href = mode === "light" ? "github.min.css" : "github-dark.min.css";
+    initMermaidTheme(mode);
+    rerenderAllMermaid();
+  },
+
+  setFontSize(px) {
+    const size = Math.max(12, Math.min(18, Number(px) || 14));
+    document.documentElement.style.setProperty("--base-font-size", size + "px");
   },
 
   clearConversation() {
@@ -572,6 +749,14 @@ window.LuminaAPI = {
         badge.className = "att-badge";
         if (a.kind === "video") badge.textContent = "录屏 " + (a.duration || 0) + "s";
         else if (a.kind === "long_screenshot") badge.textContent = "长截屏";
+        else if (a.kind === "file") {
+          box.style.padding = "6px 10px";
+          box.style.fontSize = "11.5px";
+          box.style.color = "var(--text-sec)";
+          box.textContent = a.name || "附件文件";
+          grid.appendChild(box);
+          return;
+        }
         else badge.textContent = "截图";
         box.appendChild(badge);
         box.onclick = () => {
@@ -597,8 +782,9 @@ window.LuminaAPI = {
     }
 
     root.appendChild(card);
+    latestTurnAnchor = card;
     userScrolledUp = false;
-    scrollToBottom(true);
+    card.scrollIntoView({ behavior: "auto", block: "start" });
   },
 
   startAssistantTurn(modelLabel) {
@@ -639,8 +825,8 @@ window.LuminaAPI = {
     if (!activeBody) return;
     activeRawMarkdown = fullMarkdown || "";
     activeBody.innerHTML = renderMarkdownWithMath(activeRawMarkdown);
-    enhanceCodeBlocks(activeBody);
-    scrollToBottom(false);
+    enhanceCodeBlocks(activeBody, false);
+    smartScrollForStreaming();
   },
 
   finishAssistantTurn(metaJson) {
@@ -653,7 +839,7 @@ window.LuminaAPI = {
     const finalMd = meta.response || activeRawMarkdown || "";
     if (finalMd) {
       activeBody.innerHTML = renderMarkdownWithMath(finalMd);
-      enhanceCodeBlocks(activeBody);
+      enhanceCodeBlocks(activeBody, true);
     } else if (meta.status === "CANCELED") {
       activeBody.innerHTML = `<div style="color:var(--muted);font-size:12.5px;">已停止生成。</div>`;
     }
@@ -676,13 +862,27 @@ window.LuminaAPI = {
       const left = document.createElement("span");
       left.textContent = parts.join(" · ") || "完成";
 
+      const actions = document.createElement("div");
+      actions.className = "ai-footer-actions";
+
+      if (meta.status === "SUCCESS" && (meta.model_short === "极速" || meta.model_short === "均衡")) {
+        const deepBtn = document.createElement("button");
+        deepBtn.className = "ai-copy-btn";
+        deepBtn.textContent = "深度重讲";
+        deepBtn.onclick = () => {
+          if (qtBridge && qtBridge.requestDeepRetry) qtBridge.requestDeepRetry();
+        };
+        actions.appendChild(deepBtn);
+      }
+
       const copyAll = document.createElement("button");
       copyAll.className = "ai-copy-btn";
       copyAll.textContent = "复制";
       copyAll.onclick = () => copyViaBridge(finalMd);
+      actions.appendChild(copyAll);
 
       footer.appendChild(left);
-      footer.appendChild(copyAll);
+      footer.appendChild(actions);
       activeCard.appendChild(footer);
 
       if (meta.status === "SUCCESS" && Array.isArray(FOLLOWUPS) && FOLLOWUPS.length > 0) {
@@ -711,7 +911,34 @@ window.LuminaAPI = {
     activeCard = null;
     activeBody = null;
     activeStatus = null;
-    scrollToBottom(false);
+    smartScrollForStreaming();
+  },
+
+  loadSession(turnsJson) {
+    activeBody = null;
+    activeStatus = null;
+    activeCard = null;
+    activeRawMarkdown = "";
+    latestTurnAnchor = null;
+    userScrolledUp = false;
+    root.innerHTML = "";
+    let turns = [];
+    try { turns = JSON.parse(turnsJson || "[]"); } catch (e) {}
+    if (!turns.length) {
+      renderWelcome();
+      return;
+    }
+    turns.forEach((t, idx) => {
+      if (t.role === "user") {
+        window.LuminaAPI.appendUserTurn(t.text || "", JSON.stringify(t.attachments || []), !!t.is_follow_up);
+      } else {
+        const meta = Object.assign({}, t.meta || {}, { response: t.text || "", status: "SUCCESS" });
+        const modelLabel = "灵光导师" + (meta.model_short ? " · " + meta.model_short : "");
+        window.LuminaAPI.startAssistantTurn(modelLabel);
+        window.LuminaAPI.finishAssistantTurn(JSON.stringify(meta));
+      }
+    });
+    window.scrollTo({ top: 0, behavior: "auto" });
   },
 
   showError(msg) {
@@ -735,6 +962,7 @@ renderWelcome();
 class _WebBridge(QObject):
     follow_up_requested = pyqtSignal(str)
     custom_followup_requested = pyqtSignal()
+    deep_retry_requested = pyqtSignal()
     image_open_requested = pyqtSignal(str)
 
     @pyqtSlot(str)
@@ -750,6 +978,10 @@ class _WebBridge(QObject):
     def openCustomFollowUp(self) -> None:
         self.custom_followup_requested.emit()
 
+    @pyqtSlot()
+    def requestDeepRetry(self) -> None:
+        self.deep_retry_requested.emit()
+
     @pyqtSlot(str)
     def openImage(self, path: str) -> None:
         if path and os.path.isfile(path):
@@ -761,11 +993,13 @@ class AnswerWebView(QWebEngineView):
 
     follow_up_requested = pyqtSignal(str)
     custom_followup_requested = pyqtSignal()
+    deep_retry_requested = pyqtSignal()
     image_open_requested = pyqtSignal(str)
 
-    def __init__(self, theme: str = "dark", parent=None):
+    def __init__(self, theme: str = "dark", font_size: int = 14, parent=None):
         super().__init__(parent)
         self._theme = theme
+        self._font_size = max(12, min(18, int(font_size)))
         self._loaded = False
         self._pending_js: List[str] = []
 
@@ -783,6 +1017,7 @@ class AnswerWebView(QWebEngineView):
         self._bridge = _WebBridge(self)
         self._bridge.follow_up_requested.connect(self.follow_up_requested.emit)
         self._bridge.custom_followup_requested.connect(self.custom_followup_requested.emit)
+        self._bridge.deep_retry_requested.connect(self.deep_retry_requested.emit)
         self._bridge.image_open_requested.connect(self.image_open_requested.emit)
         self._channel.registerObject("bridge", self._bridge)
         self.page().setWebChannel(self._channel)
@@ -798,6 +1033,7 @@ class AnswerWebView(QWebEngineView):
     def _on_loaded(self, ok: bool) -> None:
         self._loaded = True
         self.set_theme(self._theme)
+        self.set_font_size(self._font_size)
         while self._pending_js:
             code = self._pending_js.pop(0)
             self.page().runJavaScript(code)
@@ -811,6 +1047,10 @@ class AnswerWebView(QWebEngineView):
     def set_theme(self, theme: str) -> None:
         self._theme = theme
         self._run_js(f"window.LuminaAPI && window.LuminaAPI.setTheme({json.dumps(theme)});")
+
+    def set_font_size(self, px: int) -> None:
+        self._font_size = max(12, min(18, int(px)))
+        self._run_js(f"window.LuminaAPI && window.LuminaAPI.setFontSize({self._font_size});")
 
     def clear_conversation(self) -> None:
         self._run_js("window.LuminaAPI && window.LuminaAPI.clearConversation();")
@@ -830,6 +1070,7 @@ class AnswerWebView(QWebEngineView):
             packed.append({
                 "kind": a.get("kind", "screenshot"),
                 "path": a.get("path", ""),
+                "name": a.get("name", ""),
                 "duration": a.get("duration", 0),
                 "preview_url": preview_url,
             })
@@ -838,6 +1079,40 @@ class AnswerWebView(QWebEngineView):
             f"{json.dumps(text or '', ensure_ascii=False)}, "
             f"{json.dumps(json.dumps(packed, ensure_ascii=False))}, "
             f"{'true' if is_follow_up else 'false'});"
+        )
+
+    def load_session(self, turns: List[Dict]) -> None:
+        packed_turns = []
+        for t in turns or []:
+            if t.get("role") == "user":
+                atts = []
+                for a in t.get("attachments") or []:
+                    preview_path = a.get("thumb") or a.get("path") or ""
+                    preview_url = ""
+                    if preview_path and os.path.isfile(preview_path) and a.get("kind") != "file":
+                        preview_url = QUrl.fromLocalFile(preview_path).toString()
+                    atts.append({
+                        "kind": a.get("kind", "screenshot"),
+                        "path": a.get("path", ""),
+                        "name": a.get("name", ""),
+                        "duration": a.get("duration", 0),
+                        "preview_url": preview_url,
+                    })
+                packed_turns.append({
+                    "role": "user",
+                    "text": t.get("text", ""),
+                    "attachments": atts,
+                    "is_follow_up": bool(t.get("is_follow_up")),
+                })
+            else:
+                packed_turns.append({
+                    "role": "assistant",
+                    "text": t.get("text", ""),
+                    "meta": t.get("meta") or {},
+                })
+        self._run_js(
+            f"window.LuminaAPI && window.LuminaAPI.loadSession("
+            f"{json.dumps(json.dumps(packed_turns, ensure_ascii=False))});"
         )
 
     def start_assistant_turn(self, model_label: str) -> None:

@@ -235,6 +235,83 @@ def build_window_qss(theme: str) -> str:
         background: transparent;
         border: none;
     }}
+    QPushButton#HeaderIconBtn {{
+        background: transparent;
+        border: none;
+        border-radius: 6px;
+        min-width: 24px;
+        max-width: 24px;
+        min-height: 24px;
+        max-height: 24px;
+        padding: 0px;
+    }}
+    QPushButton#HeaderIconBtn:hover {{
+        background-color: {p['icon_hover_bg']};
+    }}
+    QWidget#HistoryView {{
+        background: transparent;
+    }}
+    QLineEdit#HistorySearch {{
+        background-color: {p['chip_bg']};
+        color: {p['text']};
+        border: 1px solid {p['chip_border']};
+        border-radius: 7px;
+        padding: 5px 10px;
+        font-size: 12px;
+        selection-background-color: {p['accent']};
+        selection-color: #FFFFFF;
+    }}
+    QLineEdit#HistorySearch:focus {{
+        border: 1px solid {p['muted']};
+    }}
+    QPushButton#FilterPill {{
+        background: transparent;
+        color: {p['muted']};
+        border: 1px solid {p['chip_border']};
+        border-radius: 11px;
+        padding: 3px 10px;
+        font-size: 11px;
+        font-weight: 500;
+    }}
+    QPushButton#FilterPill:hover {{
+        background-color: {p['icon_hover_bg']};
+        color: {p['text']};
+    }}
+    QPushButton#FilterPill[active="true"] {{
+        background-color: {p['send_active_bg']};
+        color: {p['send_active_fg']};
+        border-color: {p['send_active_bg']};
+        font-weight: 600;
+    }}
+    QScrollArea#HistoryScroll {{
+        background: transparent;
+        border: none;
+    }}
+    QWidget#HistoryList {{
+        background: transparent;
+    }}
+    QFrame#HistoryItem {{
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 8px;
+    }}
+    QFrame#HistoryItem:hover {{
+        background-color: {p['chip_bg']};
+        border: 1px solid {p['divider']};
+    }}
+    QLabel#HistoryTitle {{
+        color: {p['text']};
+        font-size: 13px;
+        font-weight: 500;
+    }}
+    QLabel#HistoryMeta {{
+        color: {p['muted']};
+        font-size: 11px;
+    }}
+    QLabel#HistoryEmpty {{
+        color: {p['muted']};
+        font-size: 12px;
+    }}
     QMenu {{
         background-color: {p['menu_bg']};
         color: {p['text']};

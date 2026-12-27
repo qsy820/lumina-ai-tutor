@@ -107,6 +107,79 @@ def make_icon(name: str, color: str, size: int = 16) -> QIcon:
         p.drawLine(QPointF(4.8, 6.6), QPointF(8.0, 9.8))
         p.drawLine(QPointF(11.2, 6.6), QPointF(8.0, 9.8))
 
+    elif name == "rect":
+        p.drawRoundedRect(QRectF(2.8, 3.8, 10.4, 8.4), 1.6, 1.6)
+
+    elif name == "pen":
+        # 简洁斜笔杆 + 笔尖
+        p.drawLine(QPointF(4.0, 12.2), QPointF(11.6, 4.6))
+        p.drawLine(QPointF(10.0, 3.0), QPointF(13.0, 6.0))
+        p.drawLine(QPointF(4.0, 12.2), QPointF(3.0, 13.0))
+        p.drawLine(QPointF(3.0, 13.0), QPointF(4.8, 12.6))
+
+    elif name == "undo":
+        # 左向撤销弧线箭头
+        path = QPainterPath()
+        path.moveTo(4.0, 6.8)
+        path.lineTo(9.4, 6.8)
+        path.arcTo(QRectF(6.2, 6.8, 6.4, 5.8), 90, -180)
+        p.drawPath(path)
+        p.drawLine(QPointF(6.2, 4.4), QPointF(3.8, 6.8))
+        p.drawLine(QPointF(6.2, 9.2), QPointF(3.8, 6.8))
+
+    elif name in ("star", "star_filled"):
+        import math
+        cx, cy = size / 2.0, size / 2.0 + 0.2
+        r_out, r_in = 5.6, 2.5
+        star = QPainterPath()
+        for i in range(10):
+            ang = math.radians(-90 + i * 36)
+            rad = r_out if i % 2 == 0 else r_in
+            pt = QPointF(cx + rad * math.cos(ang), cy + rad * math.sin(ang))
+            if i == 0:
+                star.moveTo(pt)
+            else:
+                star.lineTo(pt)
+        star.closeSubpath()
+        if name == "star_filled":
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+        else:
+            pen.setWidthF(1.35)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+        p.drawPath(star)
+
+    elif name == "history":
+        c = size / 2.0
+        p.drawArc(QRectF(2.8, 2.8, 10.4, 10.4), 140 * 16, 290 * 16)
+        p.drawLine(QPointF(8.0, 5.2), QPointF(8.0, 8.2))
+        p.drawLine(QPointF(8.0, 8.2), QPointF(10.2, 9.4))
+        p.drawLine(QPointF(2.6, 3.8), QPointF(2.8, 6.2))
+        p.drawLine(QPointF(2.8, 6.2), QPointF(5.2, 5.8))
+
+    elif name == "export":
+        # 外框 + 向上导出箭头
+        p.drawLine(QPointF(8.0, 2.8), QPointF(8.0, 9.6))
+        p.drawLine(QPointF(5.5, 5.3), QPointF(8.0, 2.8))
+        p.drawLine(QPointF(10.5, 5.3), QPointF(8.0, 2.8))
+        p.drawLine(QPointF(3.2, 8.6), QPointF(3.2, 12.6))
+        p.drawLine(QPointF(3.2, 12.6), QPointF(12.8, 12.6))
+        p.drawLine(QPointF(12.8, 12.6), QPointF(12.8, 8.6))
+
+    elif name == "file":
+        # 极简折角文档
+        doc = QPainterPath()
+        doc.moveTo(4.0, 2.6)
+        doc.lineTo(9.4, 2.6)
+        doc.lineTo(12.2, 5.4)
+        doc.lineTo(12.2, 13.4)
+        doc.lineTo(4.0, 13.4)
+        doc.closeSubpath()
+        p.drawPath(doc)
+        p.drawLine(QPointF(9.2, 2.6), QPointF(9.2, 5.6))
+        p.drawLine(QPointF(9.2, 5.6), QPointF(12.2, 5.6))
+
     p.end()
     pm.setDevicePixelRatio(float(scale))
     return QIcon(pm)

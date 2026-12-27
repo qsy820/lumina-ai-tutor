@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import subprocess
+import time
+from pathlib import Path
 from typing import Tuple
 
 import cv2
@@ -197,3 +201,101 @@ def extract_video_thumbnail(mp4_path: str, out_png: str) -> Tuple[str, float]:
     finally:
         cap.release()
     return "", round(duration, 1)
+
+
+def grab_selected_text(wait_ms: int = 160) -> str:
+    """安全模拟 Ctrl+C 抓取当前前台选中的文字，并在完成后恢复原文本剪贴板。"""
+    cb = QApplication.clipboard()
+    mime = cb.mimeData()
+    had_text = bool(mime and mime.hasText())
+    had_image = bool(mime and mime.hasImage())
+    old_text = cb.text() if had_text and not had_image else ""
+
+    sentinel = f"__LUMINA_SEL_{int(time.time() * 1000)}__"
+    if not had_image:
+        cb.setText(sentinel)
+        QApplication.processEvents()
+
+    try:
+        u32 = ctypes.windll.user32
+        VK_MENU = 0x12      # Alt
+        VK_CONTROL = 0x11   # Ctrl
+        VK_C = 0x43
+        KEYEVENTF_KEYUP = 0x0002
+        # 确保 Alt 触发键已松开，避免发成 Alt+Ctrl+C
+        u32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.03)
+        u32.keybd_event(VK_CONTROL, 0, 0, 0)
+        u32.keybd_event(VK_C, 0, 0, 0)
+        time.sleep(0.025)
+        u32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
+        u32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        if not had_image and old_text:
+            cb.setText(old_text)
+        return ""
+
+    time.sleep(wait_ms / 1000.0)
+    QApplication.processEvents()
+    grabbed = cb.text() or ""
+
+    if grabbed == sentinel:
+        grabbed = ""
+    elif had_image and grabbed == old_text:
+        grabbed = ""
+
+    # 恢复原有文本剪贴板
+    if not had_image:
+        cb.setText(old_text)
+        QApplication.processEvents()
+    return grabbed.strip()
+
+
+def get_startup_shortcut_path() -> Path:
+    appdata = os.environ.get("APPDATA") or os.path.expanduser(r"~\AppData\Roaming")
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "灵光浮窗.lnk"
+
+
+def is_autostart_enabled() -> bool:
+    return get_startup_shortcut_path().is_file()
+
+
+def set_autostart(enabled: bool) -> bool:
+    """通过 Windows 启动文件夹快捷方式开关开机自启（无需管理员权限、不改注册表）。"""
+    from src.config import PROJECT_ROOT
+
+    lnk = get_startup_shortcut_path()
+    if not enabled:
+        try:
+            if lnk.is_file():
+                lnk.unlink()
+            return True
+        except Exception:
+            return False
+
+    vbs = PROJECT_ROOT / "launch_lumina.vbs"
+    ico = PROJECT_ROOT / "assets" / "lumina_v2.ico"
+    if not ico.is_file():
+        ico = PROJECT_ROOT / "assets" / "lumina.ico"
+
+    lnk.parent.mkdir(parents=True, exist_ok=True)
+    ps_script = (
+        f"$s = New-Object -ComObject WScript.Shell; "
+        f"$c = $s.CreateShortcut('{str(lnk)}'); "
+        f"$c.TargetPath = 'C:\\Windows\\System32\\wscript.exe'; "
+        f"$c.Arguments = '\"{str(vbs)}\"'; "
+        f"$c.WorkingDirectory = '{str(PROJECT_ROOT)}'; "
+        f"$c.IconLocation = '{str(ico)},0'; "
+        f"$c.Description = '灵光浮窗 · Antigravity 答疑助手'; "
+        f"$c.Save()"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=8,
+            capture_output=True,
+        )
+        return res.returncode == 0 and lnk.is_file()
+    except Exception:
+        return False

@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import subprocess
+import threading
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from PyQt5.QtCore import (
     QEasingCurve,
@@ -22,6 +25,7 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import (
     QColor,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -33,13 +37,17 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QShortcut,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -48,16 +56,36 @@ from src.agy_engine import AgyEngine
 from src.capture.long_screenshot import LongScreenshotController
 from src.capture.region_selector import RegionSelectorOverlay
 from src.capture.screen_recorder import ScreenRecorderController
-from src.capture.win_utils import compress_image_for_ai
+from src.capture.win_utils import (
+    compress_image_for_ai,
+    extract_video_thumbnail,
+    grab_selected_text,
+    is_autostart_enabled,
+    set_autostart,
+)
 from src.config import (
+    AGY_BIN,
     CAPTURES_DIR,
+    DEFAULT_STUDY_MODE,
     MODEL_PRESETS,
+    STUDY_MODES,
     get_model_preset,
+    get_study_mode,
     save_settings,
 )
+from src.history_store import HistoryStore
 from src.ui.answer_view import AnswerWebView
 from src.ui.icons import make_icon
+from src.ui.settings_dialog import SettingsDialog
 from src.ui.theme import build_window_qss, get_palette
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv"}
+DOC_EXTS = {
+    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx",
+    ".txt", ".md", ".csv", ".json", ".xml", ".html",
+    ".py", ".c", ".cpp", ".h", ".hpp", ".java", ".js", ".ts", ".v", ".sv", ".vhd", ".vhdl", ".sql", ".sh", ".ps1",
+}
 
 SHADOW_PAD = 10
 COLLAPSED_BAR_H = 48
@@ -139,7 +167,21 @@ class _AskInputEdit(QPlainTextEdit):
         f.setPointSize(10)
         self.setFont(f)
         self.setFixedHeight(29)
+        self._history: List[str] = []
+        self._hist_idx: int = -1
+        self._hist_draft: str = ""
         self.textChanged.connect(self._adjust_height)
+
+    def push_history(self, text: str) -> None:
+        t = (text or "").strip()
+        if not t:
+            return
+        if not self._history or self._history[-1] != t:
+            self._history.append(t)
+            if len(self._history) > 40:
+                self._history.pop(0)
+        self._hist_idx = -1
+        self._hist_draft = ""
 
     def _adjust_height(self) -> None:
         lines = max(1, min(3, self.document().blockCount()))
@@ -155,6 +197,32 @@ class _AskInputEdit(QPlainTextEdit):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
             self.send_requested.emit()
             return
+        if event.key() == Qt.Key_Up and self._history:
+            cur = self.textCursor()
+            if cur.blockNumber() == 0:
+                if self._hist_idx == -1:
+                    self._hist_draft = self.toPlainText()
+                    self._hist_idx = len(self._history) - 1
+                elif self._hist_idx > 0:
+                    self._hist_idx -= 1
+                self.setPlainText(self._history[self._hist_idx])
+                c = self.textCursor()
+                c.movePosition(c.End)
+                self.setTextCursor(c)
+                return
+        if event.key() == Qt.Key_Down and self._hist_idx != -1:
+            cur = self.textCursor()
+            if cur.blockNumber() == self.document().blockCount() - 1:
+                if self._hist_idx < len(self._history) - 1:
+                    self._hist_idx += 1
+                    self.setPlainText(self._history[self._hist_idx])
+                else:
+                    self._hist_idx = -1
+                    self.setPlainText(self._hist_draft)
+                c = self.textCursor()
+                c.movePosition(c.End)
+                self.setTextCursor(c)
+                return
         super().keyPressEvent(event)
 
     def insertFromMimeData(self, source) -> None:
@@ -253,11 +321,20 @@ class _ImagePreviewDialog(QDialog):
 class LuminaFloatingWindow(QWidget):
     """灵光浮窗主窗口。"""
 
-    def __init__(self, settings: Dict, engine: AgyEngine, parent=None):
+    def __init__(
+        self,
+        settings: Dict,
+        engine: AgyEngine,
+        on_hotkeys_changed: Optional[Callable[[Dict[str, str]], List[str]]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.settings = settings
         self.engine = engine
+        self._on_hotkeys_changed = on_hotkeys_changed
         self._theme = settings.get("theme", "dark")
+        self._study_mode = settings.get("study_mode", DEFAULT_STUDY_MODE)
+        self._pending_extract_copy = False
         self._drawer_open = False
         self._drawer_target_h = int(settings.get("drawer_height", 450))
         self._attachments: List[Dict] = []
@@ -267,6 +344,30 @@ class LuminaFloatingWindow(QWidget):
         self._active_long_ctrl: Optional[LongScreenshotController] = None
         self._active_rec_ctrl: Optional[ScreenRecorderController] = None
         self._is_busy = False
+        self._drop_hovering = False
+
+        # 贴边自动收起状态
+        self._edge_auto_hide = bool(settings.get("edge_auto_hide", True))
+        self._docked_edge: Optional[str] = None
+        self._is_edge_hidden = False
+        self._saved_unhidden_geom: Optional[QRect] = None
+        self._edge_anim: Optional[QPropertyAnimation] = None
+        self._edge_hide_timer = QTimer(self)
+        self._edge_hide_timer.setSingleShot(True)
+        self._edge_hide_timer.setInterval(450)
+        self._edge_hide_timer.timeout.connect(self._collapse_to_edge)
+
+        # 异步配额查询回调信号（通过 QTimer 在主线程弹窗）
+        self._quota_ready_text: Optional[str] = None
+
+        # 本地历史记录、错题收藏与深度重讲上下文
+        self.history_store = HistoryStore()
+        self._current_session: Optional[Dict] = None
+        self._history_starred_only = False
+        self._history_open = False
+        self._last_turn_payload: Optional[tuple] = None
+        self._latest_response_text = ""
+        self._needs_reopen_context = False
 
         # 流式渲染节流
         self._stream_buffer = ""
@@ -302,6 +403,7 @@ class LuminaFloatingWindow(QWidget):
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.setMinimumWidth(520)
 
     def _build_ui(self) -> None:
@@ -345,6 +447,15 @@ class LuminaFloatingWindow(QWidget):
         div.setFixedHeight(16)
         top_lay.addWidget(div, 0, Qt.AlignVCenter)
         top_lay.addSpacing(2)
+
+        # 学习模式切换器（讲解 / 引导 / 批改 / 精读）
+        self._mode_btn = QPushButton(self._top_bar)
+        self._mode_btn.setObjectName("ModelBtn")
+        self._mode_btn.setCursor(Qt.PointingHandCursor)
+        self._mode_btn.setToolTip("切换学习模式：讲解 / 启发引导 / 作业批改 / 外文精读")
+        self._mode_btn.clicked.connect(self._show_study_mode_menu)
+        self._update_study_mode_pill()
+        top_lay.addWidget(self._mode_btn, 0, Qt.AlignVCenter)
 
         # 纯文字克制模型切换器
         self._model_btn = QPushButton(self._top_bar)
@@ -400,22 +511,38 @@ class LuminaFloatingWindow(QWidget):
         d_head.setFixedHeight(DRAWER_HEADER_H)
         dh_lay = QHBoxLayout(d_head)
         dh_lay.setContentsMargins(16, 0, 10, 0)
-        dh_lay.setSpacing(8)
+        dh_lay.setSpacing(6)
 
         d_title = QLabel("灵光答疑")
         d_title.setObjectName("DrawerTitle")
         self._d_status = QLabel("就绪")
         self._d_status.setObjectName("DrawerStatus")
 
+        self._btn_star = QPushButton(d_head)
+        self._btn_star.setObjectName("HeaderIconBtn")
+        self._btn_star.setIconSize(QSize(14, 14))
+        self._btn_star.setCursor(Qt.PointingHandCursor)
+        self._btn_star.setToolTip("收藏到错题本")
+        self._btn_star.clicked.connect(self._toggle_current_star)
+
+        self._btn_history = QPushButton(d_head)
+        self._btn_history.setObjectName("HeaderIconBtn")
+        self._btn_history.setIconSize(QSize(14, 14))
+        self._btn_history.setCursor(Qt.PointingHandCursor)
+        self._btn_history.setToolTip("历史记录与错题收藏")
+        self._btn_history.clicked.connect(self.toggle_history_panel)
+
+        self._btn_export = QPushButton(d_head)
+        self._btn_export.setObjectName("HeaderIconBtn")
+        self._btn_export.setIconSize(QSize(14, 14))
+        self._btn_export.setCursor(Qt.PointingHandCursor)
+        self._btn_export.setToolTip("导出当前对话为 Markdown")
+        self._btn_export.clicked.connect(self.export_current_markdown)
+
         btn_new = QPushButton("新对话")
         btn_new.setObjectName("DrawerMiniBtn")
         btn_new.setCursor(Qt.PointingHandCursor)
         btn_new.clicked.connect(self.reset_conversation)
-
-        btn_clear = QPushButton("清空")
-        btn_clear.setObjectName("DrawerMiniBtn")
-        btn_clear.setCursor(Qt.PointingHandCursor)
-        btn_clear.clicked.connect(self._answer_view_clear)
 
         btn_fold = QPushButton("收起")
         btn_fold.setObjectName("DrawerMiniBtn")
@@ -425,16 +552,76 @@ class LuminaFloatingWindow(QWidget):
         dh_lay.addWidget(d_title)
         dh_lay.addWidget(self._d_status)
         dh_lay.addStretch()
+        dh_lay.addWidget(self._btn_star)
+        dh_lay.addWidget(self._btn_history)
+        dh_lay.addWidget(self._btn_export)
         dh_lay.addWidget(btn_new)
-        dh_lay.addWidget(btn_clear)
         dh_lay.addWidget(btn_fold)
         drawer_lay.addWidget(d_head)
 
-        self._answer_view = AnswerWebView(theme=self._theme, parent=self._drawer)
+        # 抽屉主视图栈：0=对话流，1=历史记录与错题收藏
+        self._drawer_stack = QStackedWidget(self._drawer)
+
+        self._answer_view = AnswerWebView(
+            theme=self._theme,
+            font_size=int(self.settings.get("answer_font_size", 14)),
+            parent=self._drawer_stack,
+        )
         self._answer_view.follow_up_requested.connect(self._on_follow_up)
         self._answer_view.custom_followup_requested.connect(self.open_followup_bar)
+        self._answer_view.deep_retry_requested.connect(self._retry_with_deep_model)
         self._answer_view.image_open_requested.connect(self._open_image_preview)
-        drawer_lay.addWidget(self._answer_view, 1)
+        self._drawer_stack.addWidget(self._answer_view)
+
+        # 历史与错题面板
+        self._history_panel = QWidget(self._drawer_stack)
+        self._history_panel.setObjectName("HistoryView")
+        hp_lay = QVBoxLayout(self._history_panel)
+        hp_lay.setContentsMargins(14, 10, 14, 8)
+        hp_lay.setSpacing(8)
+
+        hp_top = QHBoxLayout()
+        hp_top.setSpacing(6)
+        self._history_search = QLineEdit(self._history_panel)
+        self._history_search.setObjectName("HistorySearch")
+        self._history_search.setPlaceholderText("搜索历史提问或关键词…")
+        self._history_search.textChanged.connect(self._rebuild_history_list)
+
+        self._filter_all = QPushButton("全部", self._history_panel)
+        self._filter_all.setObjectName("FilterPill")
+        self._filter_all.setProperty("active", "true")
+        self._filter_all.setCursor(Qt.PointingHandCursor)
+        self._filter_all.clicked.connect(lambda: self._set_history_filter(False))
+
+        self._filter_star = QPushButton("收藏", self._history_panel)
+        self._filter_star.setObjectName("FilterPill")
+        self._filter_star.setProperty("active", "false")
+        self._filter_star.setCursor(Qt.PointingHandCursor)
+        self._filter_star.clicked.connect(lambda: self._set_history_filter(True))
+
+        hp_top.addWidget(self._history_search, 1)
+        hp_top.addWidget(self._filter_all)
+        hp_top.addWidget(self._filter_star)
+        hp_lay.addLayout(hp_top)
+
+        self._history_scroll = QScrollArea(self._history_panel)
+        self._history_scroll.setObjectName("HistoryScroll")
+        self._history_scroll.setWidgetResizable(True)
+        self._history_list_w = QWidget()
+        self._history_list_w.setObjectName("HistoryList")
+        self._history_list_lay = QVBoxLayout(self._history_list_w)
+        self._history_list_lay.setContentsMargins(0, 2, 2, 4)
+        self._history_list_lay.setSpacing(4)
+        self._history_list_lay.addStretch()
+        self._history_scroll.setWidget(self._history_list_w)
+        hp_lay.addWidget(self._history_scroll, 1)
+
+        self._drawer_stack.addWidget(self._history_panel)
+        drawer_lay.addWidget(self._drawer_stack, 1)
+
+        # Ctrl+Shift+C 一键复制最新一条 AI 回答
+        self._copy_latest_sc = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        self._copy_latest_sc.activated.connect(self._copy_latest_response)
 
         # === 抽屉底部专属追问栏（点击「继续追问」或添加追问附件时展开） ===
         self._followup_wrap = QWidget(self._drawer)
@@ -532,8 +719,18 @@ class LuminaFloatingWindow(QWidget):
         self._fu_btn_long.setIcon(make_icon("long_screenshot", ic, 16))
         self._fu_btn_rec.setIcon(make_icon("record", ic, 16))
         self._fu_btn_close.setIcon(make_icon("close", pal["muted"], 14))
+        self._refresh_header_icons()
         self._refresh_send_btn()
         self._refresh_followup_send_btn()
+
+    def _refresh_header_icons(self) -> None:
+        pal = get_palette(self._theme)
+        is_starred = bool(self._current_session and self._current_session.get("starred"))
+        star_color = pal["accent"] if is_starred else pal["muted"]
+        self._btn_star.setIcon(make_icon("star_filled" if is_starred else "star", star_color, 14))
+        hist_color = pal["accent"] if self._history_open else pal["muted"]
+        self._btn_history.setIcon(make_icon("history", hist_color, 14))
+        self._btn_export.setIcon(make_icon("export", pal["muted"], 14))
 
     def _update_send_button_style(self, btn: QPushButton, has_content: bool, idle_tip: str) -> None:
         pal = get_palette(self._theme)
@@ -575,6 +772,7 @@ class LuminaFloatingWindow(QWidget):
             edit.setPalette(inp_pal)
 
         self._status_dot.set_theme(theme)
+        self._update_study_mode_pill()
         self._refresh_icons()
         if hasattr(self, "_answer_view"):
             self._answer_view.set_theme(theme)
@@ -658,8 +856,30 @@ class LuminaFloatingWindow(QWidget):
         preset = get_model_preset(self.engine.model_slug)
         enriched = dict(meta)
         enriched["model_short"] = preset["short"]
+        resp_text = meta.get("response") or self._stream_buffer or ""
+        if resp_text:
+            self._latest_response_text = resp_text
+        if self._current_session is not None and (resp_text or meta.get("status") == "SUCCESS"):
+            self._current_session["model_short"] = preset["short"]
+            self._current_session["turns"].append({
+                "role": "assistant",
+                "text": resp_text,
+                "meta": {
+                    "duration_seconds": enriched.get("duration_seconds", 0),
+                    "model_short": preset["short"],
+                    "usage": enriched.get("usage") or {},
+                },
+            })
+            self.history_store.upsert_session(self._current_session)
+            self._refresh_header_icons()
         self._answer_view.finish_assistant_turn(enriched)
         self._stream_buffer = ""
+        if self._pending_extract_copy:
+            self._pending_extract_copy = False
+            if meta.get("status") == "SUCCESS" and resp_text.strip():
+                QApplication.clipboard().setText(resp_text.strip())
+                self._on_engine_status("ready", "已提取并复制到剪贴板")
+                return
         if meta.get("status") != "ERROR":
             self._on_engine_status("ready", f"就绪 · {preset['short']}")
 
@@ -668,6 +888,34 @@ class LuminaFloatingWindow(QWidget):
         self._answer_view.show_error(msg)
 
     # === 菜单与交互 ===
+    def _update_study_mode_pill(self) -> None:
+        mode = get_study_mode(self._study_mode)
+        self._mode_btn.setText(f"{mode['short']} ▾")
+        pal = get_palette(self._theme)
+        if self._study_mode != "explain":
+            self._mode_btn.setStyleSheet(f"color: {pal['accent']}; font-weight: 600;")
+        else:
+            self._mode_btn.setStyleSheet("")
+
+    def _show_study_mode_menu(self) -> None:
+        menu = QMenu(self)
+        for m in STUDY_MODES:
+            act = QAction(f"{m['label']}  ·  {m['desc']}", menu)
+            act.setCheckable(True)
+            act.setChecked(m["key"] == self._study_mode)
+            act.triggered.connect(lambda checked=False, k=m["key"]: self._switch_study_mode(k))
+            menu.addAction(act)
+        pos = self._mode_btn.mapToGlobal(QPoint(0, self._mode_btn.height() + 6))
+        menu.exec_(pos)
+
+    def _switch_study_mode(self, key: str) -> None:
+        self._study_mode = key
+        self.settings["study_mode"] = key
+        save_settings(self.settings)
+        self._update_study_mode_pill()
+        mode = get_study_mode(key)
+        self._d_status.setText(f"模式 · {mode['label']}")
+
     def _update_model_pill(self) -> None:
         preset = get_model_preset(self.engine.model_slug)
         self._model_btn.setText(f"{preset['short']} ▾")
@@ -692,21 +940,125 @@ class LuminaFloatingWindow(QWidget):
         act_new = QAction("新建对话", menu)
         act_new.triggered.connect(self.reset_conversation)
 
+        act_hist = QAction("历史记录与错题收藏", menu)
+        act_hist.triggered.connect(lambda: (self.set_drawer_open(True), self.toggle_history_panel(True)))
+
+        act_export = QAction("导出当前对话为 Markdown", menu)
+        act_export.triggered.connect(self.export_current_markdown)
+
         act_top = QAction("保持窗口置顶", menu)
         act_top.setCheckable(True)
         act_top.setChecked(bool(self.settings.get("always_on_top", True)))
         act_top.triggered.connect(self._toggle_always_on_top)
+
+        act_auto = QAction("开机自动启动", menu)
+        act_auto.setCheckable(True)
+        act_auto.setChecked(is_autostart_enabled())
+        act_auto.triggered.connect(self._toggle_autostart)
+
+        act_settings = QAction("偏好设置…", menu)
+        act_settings.triggered.connect(self.open_settings_dialog)
+
+        act_quota = QAction("查看官方配额", menu)
+        act_quota.triggered.connect(self.show_quota_info)
 
         act_hide = QAction("隐藏到系统托盘  (Alt+Space)", menu)
         act_hide.triggered.connect(self.hide)
 
         menu.addAction(act_theme)
         menu.addAction(act_new)
+        menu.addAction(act_hist)
+        menu.addAction(act_export)
+        menu.addSeparator()
+        menu.addAction(act_settings)
+        menu.addAction(act_quota)
         menu.addAction(act_top)
+        menu.addAction(act_auto)
         menu.addSeparator()
         menu.addAction(act_hide)
         pos = self._btn_more.mapToGlobal(QPoint(-110, self._btn_more.height() + 6))
         menu.exec_(pos)
+
+    def open_settings_dialog(self) -> None:
+        self.focus_and_show()
+        dlg = SettingsDialog(self.settings, theme=self._theme, parent=self)
+        dlg.font_size_preview.connect(self._answer_view.set_font_size)
+        dlg.settings_applied.connect(self._apply_settings_update)
+        dlg.exec_()
+
+    def _apply_settings_update(self, payload: Dict) -> None:
+        fs = int(payload.get("answer_font_size", 14))
+        self.settings["answer_font_size"] = fs
+        self._answer_view.set_font_size(fs)
+
+        mode_key = payload.get("study_mode", DEFAULT_STUDY_MODE)
+        self._switch_study_mode(mode_key)
+
+        edge_on = bool(payload.get("edge_auto_hide", True))
+        self._edge_auto_hide = edge_on
+        self.settings["edge_auto_hide"] = edge_on
+        if not edge_on and self._is_edge_hidden:
+            self._expand_from_edge()
+
+        srv_on = bool(payload.get("use_shared_server", True))
+        self.settings["use_shared_server"] = srv_on
+        self.engine.set_use_shared_server(srv_on)
+
+        set_autostart(bool(payload.get("autostart", False)))
+
+        new_hks = payload.get("hotkeys")
+        if isinstance(new_hks, dict):
+            self.settings["hotkeys"] = new_hks
+            if self._on_hotkeys_changed:
+                failed = self._on_hotkeys_changed(new_hks)
+                if failed:
+                    self._d_status.setText(f"快捷键被占用：{', '.join(failed)}")
+                else:
+                    self._d_status.setText("设置已保存并生效")
+        save_settings(self.settings)
+
+    def show_quota_info(self) -> None:
+        self.set_drawer_open(True)
+        self._d_status.setText("正在查询官方配额…")
+
+        def _fetch():
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                res = subprocess.run(
+                    [AGY_BIN, "usage"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=12, creationflags=flags,
+                )
+                txt = (res.stdout or res.stderr or "").strip() or "未能获取配额信息"
+            except Exception as exc:
+                txt = f"查询配额失败：{exc}"
+            self._quota_ready_text = txt
+            QTimer.singleShot(0, self._display_quota_result)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _display_quota_result(self) -> None:
+        txt = self._quota_ready_text or ""
+        self._quota_ready_text = None
+        if not txt:
+            return
+        self._d_status.setText("配额已更新")
+        self._answer_view.append_user_turn("查看官方模型配额", [], is_follow_up=False)
+        self._answer_view.start_assistant_turn("Antigravity 配额")
+        self._answer_view.finish_assistant_turn({
+            "status": "SUCCESS",
+            "response": f"```text\n{txt}\n```",
+            "duration_seconds": 0,
+            "model_short": "本地查询",
+            "usage": {},
+        })
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        ok = set_autostart(checked)
+        if ok:
+            self._d_status.setText("已开启开机自启" if checked else "已关闭开机自启")
+        else:
+            self._d_status.setText("设置开机自启失败")
 
     def _toggle_always_on_top(self, checked: bool) -> None:
         self.settings["always_on_top"] = checked
@@ -787,6 +1139,8 @@ class LuminaFloatingWindow(QWidget):
             self.update()
 
     def focus_and_show(self) -> None:
+        if self._is_edge_hidden:
+            self._expand_from_edge()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -800,7 +1154,14 @@ class LuminaFloatingWindow(QWidget):
 
     def reset_conversation(self) -> None:
         self.engine.reset_conversation()
+        self._current_session = None
+        self._last_turn_payload = None
+        self._latest_response_text = ""
+        self._needs_reopen_context = False
+        if self._history_open:
+            self.toggle_history_panel(False)
         self._answer_view_clear()
+        self._refresh_header_icons()
 
     def _answer_view_clear(self) -> None:
         self._stream_buffer = ""
@@ -810,6 +1171,208 @@ class LuminaFloatingWindow(QWidget):
         self._followup_wrap.hide()
         self._refresh_followup_send_btn()
         self._answer_view.clear_conversation()
+
+    def _ensure_session(self) -> Dict:
+        if self._current_session is None:
+            preset = get_model_preset(self.engine.model_slug)
+            self._current_session = HistoryStore.new_session(model_short=preset["short"])
+        return self._current_session
+
+    def _copy_latest_response(self) -> None:
+        if self._latest_response_text:
+            QApplication.clipboard().setText(self._latest_response_text)
+            self._d_status.setText("已复制最新回答")
+        else:
+            self._d_status.setText("暂无可复制回答")
+
+    def _toggle_current_star(self) -> None:
+        if self._current_session is None or not self._current_session.get("turns"):
+            self._d_status.setText("暂无可收藏内容")
+            return
+        self.history_store.upsert_session(self._current_session)
+        starred = self.history_store.toggle_star(self._current_session["id"])
+        self._current_session["starred"] = starred
+        self._refresh_header_icons()
+        self._d_status.setText("已加入错题收藏" if starred else "已取消收藏")
+        if self._history_open:
+            self._rebuild_history_list()
+
+    def export_current_markdown(self) -> None:
+        if self._current_session is None or not self._current_session.get("turns"):
+            self._d_status.setText("暂无可导出对话")
+            return
+        safe_title = "".join(c for c in (self._current_session.get("title") or "灵光答疑") if c not in r'\/:*?"<>|').strip()[:32] or "灵光答疑"
+        default_name = os.path.join(os.path.expanduser(r"~\Desktop"), f"{safe_title}.md")
+        out_path, _ = QFileDialog.getSaveFileName(self, "导出对话为 Markdown", default_name, "Markdown (*.md)")
+        if not out_path:
+            return
+        try:
+            md = HistoryStore.export_session_markdown(self._current_session)
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(md)
+            self._d_status.setText("已导出 Markdown")
+        except Exception:
+            self._d_status.setText("导出失败")
+
+    # === 历史记录与错题面板 ===
+    def toggle_history_panel(self, force: Optional[bool] = None) -> None:
+        target = (not self._history_open) if force is None else bool(force)
+        self._history_open = target
+        if target:
+            self.set_drawer_open(True)
+            self._followup_wrap.hide()
+            self._rebuild_history_list()
+            self._drawer_stack.setCurrentWidget(self._history_panel)
+            self._history_search.setFocus()
+        else:
+            self._drawer_stack.setCurrentWidget(self._answer_view)
+        self._refresh_header_icons()
+
+    def _set_history_filter(self, starred_only: bool) -> None:
+        self._history_starred_only = starred_only
+        self._filter_all.setProperty("active", "false" if starred_only else "true")
+        self._filter_star.setProperty("active", "true" if starred_only else "false")
+        for b in (self._filter_all, self._filter_star):
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self._rebuild_history_list()
+
+    def _rebuild_history_list(self) -> None:
+        while self._history_list_lay.count():
+            item = self._history_list_lay.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        sessions = self.history_store.list_sessions(
+            query=self._history_search.text(),
+            starred_only=self._history_starred_only,
+        )
+        if not sessions:
+            empty = QLabel("还没有匹配的收藏错题" if self._history_starred_only else "暂无历史提问记录")
+            empty.setObjectName("HistoryEmpty")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setContentsMargins(0, 48, 0, 48)
+            self._history_list_lay.addWidget(empty)
+            self._history_list_lay.addStretch()
+            return
+
+        pal = get_palette(self._theme)
+        for s in sessions:
+            sid = s["id"]
+            row = QFrame(self._history_list_w)
+            row.setObjectName("HistoryItem")
+            row.setCursor(Qt.PointingHandCursor)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 7, 8, 7)
+            rl.setSpacing(8)
+
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            title_lbl = QLabel(s.get("title") or "未命名提问", row)
+            title_lbl.setObjectName("HistoryTitle")
+            turn_count = max(1, sum(1 for t in (s.get("turns") or []) if t.get("role") == "user"))
+            meta_lbl = QLabel(f"{s.get('updated_at', '')} · {turn_count} 轮 · {s.get('model_short', '极速')}", row)
+            meta_lbl.setObjectName("HistoryMeta")
+            text_col.addWidget(title_lbl)
+            text_col.addWidget(meta_lbl)
+            rl.addLayout(text_col, 1)
+
+            star_btn = QPushButton(row)
+            star_btn.setObjectName("HeaderIconBtn")
+            is_s = bool(s.get("starred"))
+            star_btn.setIcon(make_icon("star_filled" if is_s else "star", pal["accent"] if is_s else pal["muted"], 13))
+            star_btn.setIconSize(QSize(13, 13))
+            star_btn.setCursor(Qt.PointingHandCursor)
+            star_btn.clicked.connect(lambda checked=False, _id=sid: self._toggle_history_item_star(_id))
+
+            del_btn = QPushButton(row)
+            del_btn.setObjectName("HeaderIconBtn")
+            del_btn.setIcon(make_icon("close", pal["muted"], 12))
+            del_btn.setIconSize(QSize(12, 12))
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.clicked.connect(lambda checked=False, _id=sid: self._delete_history_item(_id))
+
+            rl.addWidget(star_btn)
+            rl.addWidget(del_btn)
+            row.mousePressEvent = lambda e, _id=sid: self._open_history_session(_id)
+            self._history_list_lay.addWidget(row)
+
+        self._history_list_lay.addStretch()
+
+    def _toggle_history_item_star(self, sid: str) -> None:
+        starred = self.history_store.toggle_star(sid)
+        if self._current_session and self._current_session.get("id") == sid:
+            self._current_session["starred"] = starred
+            self._refresh_header_icons()
+        self._rebuild_history_list()
+
+    def _delete_history_item(self, sid: str) -> None:
+        self.history_store.delete_session(sid)
+        if self._current_session and self._current_session.get("id") == sid:
+            self._current_session = None
+            self._refresh_header_icons()
+        self._rebuild_history_list()
+
+    def _open_history_session(self, sid: str) -> None:
+        s = self.history_store.get_session(sid)
+        if not s:
+            return
+        self._current_session = dict(s)
+        self._current_session["turns"] = list(s.get("turns") or [])
+        self._needs_reopen_context = True
+        turns = self._current_session["turns"]
+        # 记录最新一条 AI 回复用于 Ctrl+Shift+C
+        self._latest_response_text = ""
+        for t in reversed(turns):
+            if t.get("role") == "assistant" and t.get("text"):
+                self._latest_response_text = t["text"]
+                break
+        self._last_turn_payload = None
+        for t in reversed(turns):
+            if t.get("role") == "user":
+                self._last_turn_payload = (t.get("text", ""), list(t.get("attachments") or []), bool(t.get("is_follow_up")))
+                break
+        self._drawer_stack.setCurrentWidget(self._answer_view)
+        self._history_open = False
+        self._answer_view.load_session(turns)
+        self._refresh_header_icons()
+
+    def _build_reopen_context_prefix(self) -> str:
+        if not self._needs_reopen_context or not self._current_session:
+            return ""
+        self._needs_reopen_context = False
+        parts = []
+        for t in (self._current_session.get("turns") or [])[-4:]:
+            role = "学生之前问" if t.get("role") == "user" else "导师之前答"
+            txt = (t.get("text") or "").strip().replace("\n", " ")[:260]
+            if txt:
+                parts.append(f"{role}：{txt}")
+        if not parts:
+            return ""
+        return "【接续历史对话上下文】\n" + "\n".join(parts) + "\n\n"
+
+    def _retry_with_deep_model(self) -> None:
+        if not self._last_turn_payload or self.engine.is_busy:
+            return
+        text, atts, is_fu = self._last_turn_payload
+        deep_slug = "gemini-4-carbon-medium"
+        self.engine.reset_conversation(deep_slug)
+        self._update_model_pill()
+        if is_fu:
+            self.submit_followup(override_text=text, auto_attachments=atts)
+        else:
+            self.submit_question(override_text=text, auto_attachments=atts)
+
+    def explain_selection(self) -> None:
+        """全局 Alt+E 划词秒答。"""
+        selected = grab_selected_text()
+        if not selected:
+            self.focus_and_show()
+            self._d_status.setText("请先选中文字再按 Alt+E")
+            return
+        prompt = f"请用学生好理解的方式解释下面这段内容：\n\n{selected}"
+        self.submit_question(override_text=prompt, auto_attachments=[])
 
     def _on_send_or_stop(self) -> None:
         if self.engine.is_busy:
@@ -823,7 +1386,12 @@ class LuminaFloatingWindow(QWidget):
         else:
             self.submit_followup()
 
-    def submit_question(self, override_text: Optional[str] = None, auto_attachments: Optional[List[Dict]] = None) -> None:
+    def submit_question(
+        self,
+        override_text: Optional[str] = None,
+        auto_attachments: Optional[List[Dict]] = None,
+        is_extract: bool = False,
+    ) -> None:
         if self.engine.is_busy:
             self.engine.stop_current_turn()
             return
@@ -834,19 +1402,44 @@ class LuminaFloatingWindow(QWidget):
             return
 
         if override_text is None:
+            self._input.push_history(text)
             self._input.clear()
         if auto_attachments is None and self._attachments:
             self._attachments.clear()
             self._rebuild_attachment_strip()
 
+        if self._history_open:
+            self.toggle_history_panel(False)
+
+        self._pending_extract_copy = bool(is_extract)
+        preset = get_model_preset(self.engine.model_slug)
+        mode_obj = get_study_mode(self._study_mode)
+        display_user_text = text if text else ("提取图中文字与公式" if is_extract else "")
+        self._current_session = HistoryStore.new_session(model_short=preset["short"])
+        self._current_session["turns"].append({
+            "role": "user",
+            "text": display_user_text,
+            "attachments": atts,
+            "is_follow_up": False,
+        })
+        self._needs_reopen_context = False
+        self._last_turn_payload = (text, atts, False)
+
         self._refresh_send_btn()
+        self._refresh_header_icons()
         self.set_drawer_open(True)
         self.focus_and_show()
         self._stream_buffer = ""
-        self._answer_view.append_user_turn(text, atts, is_follow_up=False)
-        preset = get_model_preset(self.engine.model_slug)
-        self._answer_view.start_assistant_turn(f"灵光导师 · {preset['short']}")
-        self.engine.send_question(text, atts, is_follow_up=False)
+        self._answer_view.append_user_turn(display_user_text, atts, is_follow_up=False)
+        head_tag = "公式提取" if is_extract else (mode_obj["short"] if self._study_mode != "explain" else preset["short"])
+        self._answer_view.start_assistant_turn(f"灵光导师 · {head_tag}")
+        self.engine.send_question(
+            text,
+            atts,
+            is_follow_up=False,
+            study_mode=self._study_mode,
+            is_extract=is_extract,
+        )
 
     def _on_follow_up(self, prompt: str) -> None:
         self.submit_followup(override_text=prompt, auto_attachments=[])
@@ -880,6 +1473,7 @@ class LuminaFloatingWindow(QWidget):
             return
 
         if override_text is None:
+            self._followup_input.push_history(text)
             self._followup_input.clear()
         if auto_attachments is None and self._followup_attachments:
             self._followup_attachments.clear()
@@ -889,6 +1483,19 @@ class LuminaFloatingWindow(QWidget):
                 self._followup_attachments,
                 self._remove_followup_attachment,
             )
+
+        if self._history_open:
+            self.toggle_history_panel(False)
+
+        ctx_prefix = self._build_reopen_context_prefix()
+        sess = self._ensure_session()
+        sess["turns"].append({
+            "role": "user",
+            "text": text,
+            "attachments": atts,
+            "is_follow_up": True,
+        })
+        self._last_turn_payload = (text, atts, True)
 
         self._refresh_followup_send_btn()
         self.set_drawer_open(True)
@@ -900,15 +1507,16 @@ class LuminaFloatingWindow(QWidget):
         self._answer_view.append_user_turn(text, atts, is_follow_up=True)
         preset = get_model_preset(self.engine.model_slug)
         self._answer_view.start_assistant_turn(f"灵光导师 · {preset['short']}")
-        self.engine.send_question(text, atts, is_follow_up=True)
+        self.engine.send_question(ctx_prefix + text, atts, is_follow_up=True)
         self._followup_input.setFocus()
 
     # === 附件管理 ===
-    def add_attachment(self, kind: str, path: str, thumb: str = "", duration: float = 0.0) -> None:
+    def add_attachment(self, kind: str, path: str, thumb: str = "", duration: float = 0.0, name: str = "") -> None:
         self._attachments.append({
             "kind": kind,
             "path": path,
-            "thumb": thumb or (path if kind != "video" else ""),
+            "name": name or os.path.basename(path),
+            "thumb": thumb or (path if kind not in ("video", "file") else ""),
             "duration": duration,
         })
         self._rebuild_attachment_strip()
@@ -923,11 +1531,12 @@ class LuminaFloatingWindow(QWidget):
             self._refresh_send_btn()
             self._sync_window_height()
 
-    def add_followup_attachment(self, kind: str, path: str, thumb: str = "", duration: float = 0.0) -> None:
+    def add_followup_attachment(self, kind: str, path: str, thumb: str = "", duration: float = 0.0, name: str = "") -> None:
         self._followup_attachments.append({
             "kind": kind,
             "path": path,
-            "thumb": thumb or (path if kind != "video" else ""),
+            "name": name or os.path.basename(path),
+            "thumb": thumb or (path if kind not in ("video", "file") else ""),
             "duration": duration,
         })
         self._rebuild_att_strip(
@@ -978,21 +1587,27 @@ class LuminaFloatingWindow(QWidget):
 
             thumb_lbl = QLabel(chip)
             thumb_lbl.setFixedSize(28, 28)
+            thumb_lbl.setAlignment(Qt.AlignCenter)
             thumb_lbl.setStyleSheet("border-radius:5px; background:rgba(0,0,0,0.18); border:none;")
+            kind = att.get("kind", "screenshot")
             preview_path = att.get("thumb") or ""
-            if preview_path and os.path.isfile(preview_path):
+            if kind == "file":
+                thumb_lbl.setPixmap(make_icon("file", pal["text_secondary"], 15).pixmap(15, 15))
+            elif preview_path and os.path.isfile(preview_path):
                 pm = QPixmap(preview_path).scaled(28, 28, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
                 thumb_lbl.setPixmap(pm)
             thumb_lbl.setCursor(Qt.PointingHandCursor)
-            if att.get("kind") != "video" and os.path.isfile(att.get("path", "")):
+            if kind not in ("video", "file") and os.path.isfile(att.get("path", "")):
                 p = att["path"]
                 thumb_lbl.mousePressEvent = lambda e, path=p: self._open_image_preview(path)
 
-            kind = att.get("kind", "screenshot")
             if kind == "video":
                 label_txt = f"录屏 {att.get('duration', 0):.0f}s"
             elif kind == "long_screenshot":
                 label_txt = f"长截屏 {idx + 1}"
+            elif kind == "file":
+                raw_name = att.get("name") or os.path.basename(att.get("path", ""))
+                label_txt = raw_name[:16] + ("…" if len(raw_name) > 16 else "")
             else:
                 label_txt = f"截图 {idx + 1}"
 
@@ -1057,6 +1672,9 @@ class LuminaFloatingWindow(QWidget):
                 return
             path = payload.get("path", "")
             att = {"kind": "screenshot", "path": path, "thumb": path, "duration": 0}
+            if action == "extract":
+                self.submit_question(override_text="", auto_attachments=[att], is_extract=True)
+                return
             if target == "followup":
                 if action == "ask":
                     self.submit_followup(override_text="", auto_attachments=[att])
@@ -1197,6 +1815,133 @@ class LuminaFloatingWindow(QWidget):
         else:
             self.setCursor(Qt.ArrowCursor)
 
+    # === 拖拽上传图片 / 视频 / 文档 / 代码 ===
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    if ext in IMAGE_EXTS or ext in VIDEO_EXTS or ext in DOC_EXTS:
+                        event.acceptProposedAction()
+                        self._drop_hovering = True
+                        self.update()
+                        return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        if self._drop_hovering:
+            self._drop_hovering = False
+            self.update()
+
+    def dropEvent(self, event) -> None:
+        self._drop_hovering = False
+        self.update()
+        to_followup = self._followup_wrap.isVisible() and self._drawer_open
+        added = 0
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            src = url.toLocalFile()
+            if not os.path.isfile(src):
+                continue
+            orig_name = os.path.basename(src)
+            ext = os.path.splitext(orig_name)[1].lower()
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            safe_name = "".join(c for c in orig_name if c not in r'\/:*?"<>|')[:48]
+            dst = str(CAPTURES_DIR / f"drop_{ts}_{safe_name}")
+            if ext in IMAGE_EXTS:
+                try:
+                    from PIL import Image
+                    with Image.open(src) as im:
+                        compress_image_for_ai(im, dst, max_width=1920)
+                except Exception:
+                    shutil.copy2(src, dst)
+                if to_followup:
+                    self.add_followup_attachment("screenshot", dst, name=orig_name)
+                else:
+                    self.add_attachment("screenshot", dst, name=orig_name)
+                added += 1
+            elif ext in VIDEO_EXTS:
+                shutil.copy2(src, dst)
+                thumb_p = dst + "_thumb.png"
+                thumb, dur = extract_video_thumbnail(dst, thumb_p)
+                if to_followup:
+                    self.add_followup_attachment("video", dst, thumb=thumb, duration=dur, name=orig_name)
+                else:
+                    self.add_attachment("video", dst, thumb=thumb, duration=dur, name=orig_name)
+                added += 1
+            elif ext in DOC_EXTS:
+                shutil.copy2(src, dst)
+                if to_followup:
+                    self.add_followup_attachment("file", dst, name=orig_name)
+                else:
+                    self.add_attachment("file", dst, name=orig_name)
+                added += 1
+        if added:
+            event.acceptProposedAction()
+
+    # === 贴边自动收起（边缘微胶囊） ===
+    def enterEvent(self, event) -> None:
+        self._edge_hide_timer.stop()
+        if self._is_edge_hidden:
+            self._expand_from_edge()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if (
+            self._edge_auto_hide
+            and self._docked_edge
+            and not self._drawer_open
+            and not self._is_busy
+            and not self._is_edge_hidden
+            and not self._input.toPlainText().strip()
+            and not self._attachments
+            and self._drag_pos is None
+        ):
+            self._edge_hide_timer.start()
+        super().leaveEvent(event)
+
+    def _collapse_to_edge(self) -> None:
+        if not self._docked_edge or self._drawer_open or self._is_busy or self._is_edge_hidden:
+            return
+        if self.geometry().contains(QApplication.desktop().cursor().pos()):
+            return
+        self._saved_unhidden_geom = self.geometry()
+        self._is_edge_hidden = True
+        self._top_bar.hide()
+        self._att_strip.hide()
+        self.setMinimumWidth(16)
+        self.setMinimumHeight(16)
+
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        sg = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        g = self._saved_unhidden_geom
+        if self._docked_edge == "top":
+            pw, ph = 136, 18
+            target = QRect(g.center().x() - pw // 2, sg.top() - 4, pw, ph)
+        elif self._docked_edge == "left":
+            pw, ph = 18, 104
+            target = QRect(sg.left() - 4, g.center().y() - ph // 2, pw, ph)
+        else:
+            pw, ph = 18, 104
+            target = QRect(sg.right() - pw + 4, g.center().y() - ph // 2, pw, ph)
+
+        self.setGeometry(target)
+        self.update()
+
+    def _expand_from_edge(self) -> None:
+        if not self._is_edge_hidden:
+            return
+        self._is_edge_hidden = False
+        self.setMinimumWidth(520)
+        target = self._saved_unhidden_geom
+        if target is not None:
+            self.setGeometry(target)
+        self._top_bar.show()
+        if self._attachments:
+            self._att_strip.show()
+        self.update()
+
     def mouseReleaseEvent(self, event) -> None:
         if self._resize_mode:
             self._resize_mode = None
@@ -1206,22 +1951,66 @@ class LuminaFloatingWindow(QWidget):
         if self._drag_pos is not None:
             self._drag_pos = None
             self._status_dot.setCursor(Qt.OpenHandCursor)
+            # 顶部/左/右边缘轻磁吸与防跑出屏幕边界
+            screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+            if screen:
+                sg = screen.availableGeometry()
+                nx, ny = self.x(), self.y()
+                docked: Optional[str] = None
+                if not self._drawer_open and self._edge_auto_hide:
+                    if abs(ny - sg.top()) <= 14:
+                        ny = sg.top()
+                        docked = "top"
+                    elif abs(nx - sg.left()) <= 14:
+                        nx = sg.left()
+                        docked = "left"
+                    elif abs((nx + self.width()) - sg.right()) <= 14:
+                        nx = sg.right() - self.width()
+                        docked = "right"
+                elif abs(ny - sg.top()) <= 16:
+                    ny = sg.top() + 8
+                nx = max(sg.left(), min(sg.right() - self.width(), nx))
+                ny = max(sg.top(), min(sg.bottom() - COLLAPSED_BAR_H - SHADOW_PAD * 2, ny))
+                self._docked_edge = docked
+                if (nx, ny) != (self.x(), self.y()):
+                    self.move(nx, ny)
             self.settings["window_x"] = self.x()
             self.settings["window_y"] = self.y()
             save_settings(self.settings)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:
-            if self._drawer_open:
+            if self._history_open:
+                self.toggle_history_panel(False)
+            elif self._followup_wrap.isVisible():
+                self.close_followup_bar()
+            elif self._drawer_open:
                 self.set_drawer_open(False)
             else:
                 self.hide()
 
-    # === 极简实感机身与柔和投影 ===
+    # === 极简实感机身与柔和投影（支持贴边微胶囊态） ===
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         is_dark = self._theme == "dark"
+
+        if self._is_edge_hidden:
+            pill = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+            bg_col = QColor(24, 24, 27, 236) if is_dark else QColor(250, 249, 246, 244)
+            bd_col = QColor(255, 255, 255, 42) if is_dark else QColor(24, 24, 27, 36)
+            p.setBrush(bg_col)
+            p.setPen(QPen(bd_col, 1.0))
+            p.drawRoundedRect(pill, 7.0, 7.0)
+            grip_col = QColor("#D97757") if is_dark else QColor("#C2593A")
+            p.setPen(Qt.NoPen)
+            p.setBrush(grip_col)
+            if self._docked_edge == "top":
+                p.drawRoundedRect(QRectF(pill.center().x() - 22, pill.center().y() - 1.5, 44, 3), 1.5, 1.5)
+            else:
+                p.drawRoundedRect(QRectF(pill.center().x() - 1.5, pill.center().y() - 18, 3, 36), 1.5, 1.5)
+            return
+
         body = self.rect().adjusted(SHADOW_PAD, SHADOW_PAD, -SHADOW_PAD, -SHADOW_PAD)
 
         # 柔和中性多层阴影
@@ -1265,8 +2054,12 @@ class LuminaFloatingWindow(QWidget):
             p.fillRect(body.left(), body.top(), body.width(), 2, grad)
         p.restore()
 
-        # 1px 克制阳极氧化边框
-        border_col = QColor(255, 255, 255, 28) if is_dark else QColor(24, 24, 27, 28)
-        p.setPen(QPen(border_col, 1.0))
+        # 1px 克制阳极氧化边框（拖入文件时切换暖陶色虚线高亮）
+        if self._drop_hovering:
+            accent = QColor("#D97757") if is_dark else QColor("#C2593A")
+            p.setPen(QPen(accent, 1.8, Qt.DashLine))
+        else:
+            border_col = QColor(255, 255, 255, 28) if is_dark else QColor(24, 24, 27, 28)
+            p.setPen(QPen(border_col, 1.0))
         p.setBrush(Qt.NoBrush)
         p.drawPath(path)

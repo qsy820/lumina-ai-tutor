@@ -101,7 +101,7 @@ class LongScreenshotStitcher:
         prev_gray = cv2.cvtColor(prev[:, margin_x:w - margin_x], cv2.COLOR_BGR2GRAY)
         curr_gray = cv2.cvtColor(curr[:, margin_x:w - margin_x], cv2.COLOR_BGR2GRAY)
 
-        # 底部预留一点边距避开固定页脚
+        # 底部预留一点边距避开固定页脚，使用 Sobel 纹理能量自动挑选最富含文字/线条的候选匹配条
         foot_pad = min(20, max(4, int(h * 0.04)))
         avail_h = h - self.sticky_top - foot_pad
         strip_h = max(36, min(140, int(avail_h * 0.28)))
@@ -109,7 +109,28 @@ class LongScreenshotStitcher:
             self.unchanged_count += 1
             return False, "too_short"
 
-        strip_y1 = h - foot_pad - strip_h
+        min_y1 = max(self.sticky_top + 6, int(h * 0.40))
+        max_y1 = h - foot_pad - strip_h
+        if min_y1 > max_y1:
+            candidates = [max_y1]
+        else:
+            # 从下向上采样，优先选择靠下且具备足够纹理（非大片留白）的条带，避免大步滚屏时被顶栏遮挡
+            candidates = [int(round(y)) for y in np.linspace(max_y1, min_y1, 7)]
+
+        best_y1 = max_y1
+        best_score = -1.0
+        for cand_y1 in candidates:
+            strip = prev_gray[cand_y1:cand_y1 + strip_h, :]
+            sobel_y = cv2.Sobel(strip, cv2.CV_32F, 0, 1, ksize=3)
+            energy = float(np.mean(np.abs(sobel_y))) + float(np.std(strip)) * 0.5
+            if energy >= 8.0:
+                best_y1 = cand_y1
+                break
+            if energy > best_score:
+                best_score = energy
+                best_y1 = cand_y1
+
+        strip_y1 = best_y1
         strip_y2 = strip_y1 + strip_h
         template = prev_gray[strip_y1:strip_y2, :]
 
@@ -125,13 +146,11 @@ class LongScreenshotStitcher:
         scroll_delta = strip_y1 - matched_y
 
         if max_val >= 0.72 and scroll_delta > 4:
-            # 用 prev_frame 的 strip 底端对齐 curr_frame 的对应位置，将新露出的底部像素接上
-            # 同时补齐之前避开的 foot_pad 区域（如果是连续滚动，新内容从 matched_y + strip_h 开始）
-            prev_anchor = strip_y2
             curr_anchor = matched_y + strip_h
-            # 若 canvas 当前底部仍包含上一帧的 foot_pad，截掉旧 foot_pad 再接新内容保持无缝
-            if foot_pad > 0 and self.canvas.shape[0] > foot_pad:
-                self.canvas = self.canvas[:-foot_pad]
+            # 精确裁去上一帧 strip 以下的尾部（可能是空白或固定页脚），再拼接 curr 的对应新像素
+            prev_tail = h - strip_y2
+            if prev_tail > 0 and self.canvas.shape[0] > prev_tail:
+                self.canvas = self.canvas[:-prev_tail]
             new_slice = curr[curr_anchor:, :]
             if new_slice.shape[0] > 0:
                 self.canvas = np.vstack([self.canvas, new_slice])

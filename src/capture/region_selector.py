@@ -91,6 +91,12 @@ class RegionSelectorOverlay(QWidget):
         self._cursor_pos = QPoint(vrect.width() // 2, vrect.height() // 2)
         self._selection = QRect()
         self._has_selection = False
+        # 截图标注状态（红框 / 红笔圈画，AI 会优先讲解标注区域）
+        self._anno_tool: Optional[str] = None  # None | "rect" | "pen"
+        self._annotations: list[dict] = []
+        self._drawing_anno = False
+        self._current_anno: Optional[dict] = None
+        self._anno_start = QPoint()
 
         # 顶部模式提示栏（录屏模式带“全屏录制”快捷按钮）
         self._top_bar = QWidget(self)
@@ -176,17 +182,57 @@ class RegionSelectorOverlay(QWidget):
             QPushButton#PrimaryAsk:hover {
                 background: #FFFFFF;
             }
+            QPushButton#AnnoTool:checked {
+                background: rgba(229, 83, 75, 42);
+                color: #FCA5A5;
+            }
+            QFrame#BarSep {
+                background: rgba(255, 255, 255, 34);
+                max-width: 1px;
+                min-width: 1px;
+                margin: 4px 2px;
+            }
         """)
         ab_layout = QHBoxLayout(self._action_bar)
         ab_layout.setContentsMargins(5, 5, 5, 5)
         ab_layout.setSpacing(3)
+
+        from PyQt5.QtWidgets import QFrame
+        self._btn_anno_rect = QPushButton("红框")
+        self._btn_anno_rect.setObjectName("AnnoTool")
+        self._btn_anno_rect.setCheckable(True)
+        self._btn_anno_rect.setToolTip("框出重点区域，AI 会优先讲解")
+        self._btn_anno_rect.setCursor(Qt.PointingHandCursor)
+        self._btn_anno_rect.clicked.connect(lambda: self._toggle_anno_tool("rect"))
+
+        self._btn_anno_pen = QPushButton("圈画")
+        self._btn_anno_pen.setObjectName("AnnoTool")
+        self._btn_anno_pen.setCheckable(True)
+        self._btn_anno_pen.setToolTip("自由圈出难点位置")
+        self._btn_anno_pen.setCursor(Qt.PointingHandCursor)
+        self._btn_anno_pen.clicked.connect(lambda: self._toggle_anno_tool("pen"))
+
+        self._btn_anno_undo = QPushButton("撤销")
+        self._btn_anno_undo.setToolTip("撤销上一笔 (Ctrl+Z)")
+        self._btn_anno_undo.setCursor(Qt.PointingHandCursor)
+        self._btn_anno_undo.clicked.connect(self._undo_annotation)
+
+        bar_sep = QFrame()
+        bar_sep.setObjectName("BarSep")
+        bar_sep.setFixedHeight(16)
 
         btn_ask = QPushButton("直接提问")
         btn_ask.setObjectName("PrimaryAsk")
         btn_ask.setCursor(Qt.PointingHandCursor)
         btn_ask.clicked.connect(lambda: self._finalize_screenshot("ask"))
 
-        btn_attach = QPushButton("加入输入框")
+        btn_extract = QPushButton("提取公式")
+        btn_extract.setToolTip("识别文字与 LaTeX 公式并自动复制到剪贴板")
+        btn_extract.setCursor(Qt.PointingHandCursor)
+        btn_extract.clicked.connect(lambda: self._finalize_screenshot("extract"))
+
+        btn_attach = QPushButton("加入")
+        btn_attach.setToolTip("添加到输入框继续配文字")
         btn_attach.setCursor(Qt.PointingHandCursor)
         btn_attach.clicked.connect(lambda: self._finalize_screenshot("attach"))
 
@@ -199,7 +245,7 @@ class RegionSelectorOverlay(QWidget):
         btn_cancel.setCursor(Qt.PointingHandCursor)
         btn_cancel.clicked.connect(self._abort)
 
-        for b in (btn_ask, btn_attach, btn_copy, btn_cancel):
+        for b in (self._btn_anno_rect, self._btn_anno_pen, self._btn_anno_undo, bar_sep, btn_ask, btn_extract, btn_attach, btn_copy, btn_cancel):
             ab_layout.addWidget(b)
         self._action_bar.adjustSize()
 
@@ -248,11 +294,58 @@ class RegionSelectorOverlay(QWidget):
         })
         self.close()
 
+    def _toggle_anno_tool(self, tool: str) -> None:
+        if self._anno_tool == tool:
+            self._anno_tool = None
+        else:
+            self._anno_tool = tool
+        self._btn_anno_rect.setChecked(self._anno_tool == "rect")
+        self._btn_anno_pen.setChecked(self._anno_tool == "pen")
+        self.setCursor(Qt.CrossCursor if self._anno_tool else Qt.ArrowCursor)
+
+    def _undo_annotation(self) -> None:
+        if self._annotations:
+            self._annotations.pop()
+            self.update()
+
+    def _bake_annotations(self, cropped: Image.Image) -> Image.Image:
+        if not self._annotations:
+            return cropped
+        qimg = _pil_to_qpixmap(cropped).toImage().convertToFormat(QImage.Format_ARGB32)
+        p = QPainter(qimg)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen_w = max(2.0, 2.5 * ((self._scale_x + self._scale_y) / 2.0))
+        pen = QPen(QColor("#E5534B"), pen_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        ox, oy = self._selection.x(), self._selection.y()
+        for item in self._annotations:
+            if item["type"] == "rect":
+                r = item["rect"]
+                rx = (r.x() - ox) * self._scale_x
+                ry = (r.y() - oy) * self._scale_y
+                rw = r.width() * self._scale_x
+                rh = r.height() * self._scale_y
+                p.drawRoundedRect(int(rx), int(ry), int(rw), int(rh), 4, 4)
+            elif item["type"] == "pen" and len(item["points"]) >= 2:
+                path = QPainterPath()
+                pts = item["points"]
+                path.moveTo((pts[0].x() - ox) * self._scale_x, (pts[0].y() - oy) * self._scale_y)
+                for pt in pts[1:]:
+                    path.lineTo((pt.x() - ox) * self._scale_x, (pt.y() - oy) * self._scale_y)
+                p.drawPath(path)
+        p.end()
+        qimg_rgb = qimg.convertToFormat(QImage.Format_RGB888)
+        ptr = qimg_rgb.constBits()
+        ptr.setsize(qimg_rgb.byteCount())
+        bpl = qimg_rgb.bytesPerLine()
+        return Image.frombuffer("RGB", (qimg_rgb.width(), qimg_rgb.height()), bytes(ptr), "raw", "RGB", bpl, 1).copy()
+
     def _finalize_screenshot(self, action: str) -> None:
         if not self._has_selection or self._selection.width() < 8 or self._selection.height() < 8:
             return
         cx, cy, cw, ch = self._to_phys_crop(self._selection)
-        cropped = self._pil_full.crop((cx, cy, cx + cw, cy + ch))
+        cropped = self._bake_annotations(self._pil_full.crop((cx, cy, cx + cw, cy + ch)))
         if action == "copy":
             QApplication.clipboard().setPixmap(_pil_to_qpixmap(cropped))
             self.region_captured.emit({
@@ -311,7 +404,22 @@ class RegionSelectorOverlay(QWidget):
             self._abort()
             return
         if event.button() == Qt.LeftButton:
+            # 处于标注模式且点击在选区内：绘制红框或红笔圈画
+            if self._has_selection and self._anno_tool and self._selection.contains(event.pos()):
+                self._drawing_anno = True
+                self._anno_start = event.pos()
+                if self._anno_tool == "rect":
+                    self._current_anno = {"type": "rect", "rect": QRect(event.pos(), event.pos())}
+                else:
+                    self._current_anno = {"type": "pen", "points": [event.pos()]}
+                self.update()
+                return
             self._action_bar.hide()
+            self._annotations.clear()
+            self._anno_tool = None
+            if hasattr(self, "_btn_anno_rect"):
+                self._btn_anno_rect.setChecked(False)
+                self._btn_anno_pen.setChecked(False)
             self._dragging = True
             self._start_pos = event.pos()
             self._curr_pos = event.pos()
@@ -322,6 +430,17 @@ class RegionSelectorOverlay(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         self._cursor_pos = event.pos()
+        if self._drawing_anno and self._current_anno is not None:
+            pos = event.pos()
+            cx = max(self._selection.left(), min(self._selection.right(), pos.x()))
+            cy = max(self._selection.top(), min(self._selection.bottom(), pos.y()))
+            clamped = QPoint(cx, cy)
+            if self._current_anno["type"] == "rect":
+                self._current_anno["rect"] = QRect(self._anno_start, clamped).normalized()
+            else:
+                self._current_anno["points"].append(clamped)
+            self.update()
+            return
         if self._dragging:
             self._curr_pos = event.pos()
             self._selection = QRect(self._start_pos, self._curr_pos).normalized()
@@ -329,6 +448,22 @@ class RegionSelectorOverlay(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._drawing_anno:
+            self._drawing_anno = False
+            if self._current_anno is not None:
+                valid = (
+                    self._current_anno["type"] == "rect"
+                    and self._current_anno["rect"].width() >= 4
+                    and self._current_anno["rect"].height() >= 4
+                ) or (
+                    self._current_anno["type"] == "pen"
+                    and len(self._current_anno["points"]) >= 2
+                )
+                if valid:
+                    self._annotations.append(self._current_anno)
+            self._current_anno = None
+            self.update()
+            return
         if event.button() == Qt.LeftButton and self._dragging:
             self._dragging = False
             self._curr_pos = event.pos()
@@ -350,6 +485,9 @@ class RegionSelectorOverlay(QWidget):
                 self._finalize_screenshot("ask")
 
     def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Z and (event.modifiers() & Qt.ControlModifier):
+            self._undo_annotation()
+            return
         if event.key() == Qt.Key_Escape:
             self._abort()
         elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._has_selection:
@@ -391,6 +529,27 @@ class RegionSelectorOverlay(QWidget):
             p.setBrush(QColor("#FFFFFF"))
             for pt in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
                 p.drawEllipse(pt, 3.4, 3.4)
+
+            # 绘制已添加的红框 / 红笔圈画标注（限定在选区内）
+            all_annos = list(self._annotations)
+            if self._current_anno is not None:
+                all_annos.append(self._current_anno)
+            if all_annos:
+                p.save()
+                p.setClipRect(r)
+                p.setPen(QPen(QColor("#E5534B"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                for item in all_annos:
+                    if item["type"] == "rect":
+                        p.drawRoundedRect(item["rect"], 3, 3)
+                    elif item["type"] == "pen" and len(item["points"]) >= 2:
+                        path = QPainterPath()
+                        pts = item["points"]
+                        path.moveTo(pts[0])
+                        for pt in pts[1:]:
+                            path.lineTo(pt)
+                        p.drawPath(path)
+                p.restore()
 
             # 尺寸胶囊
             _, _, pw, ph = self._to_phys_crop(r)
